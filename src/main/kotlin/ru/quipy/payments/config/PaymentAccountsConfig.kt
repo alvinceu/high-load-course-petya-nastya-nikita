@@ -4,10 +4,13 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import io.micrometer.core.instrument.MeterRegistry
+import io.micrometer.core.instrument.binder.jvm.ExecutorServiceMetrics
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
+import ru.quipy.common.utils.CallerBlockingRejectedExecutionHandler
+import ru.quipy.common.utils.NamedThreadFactory
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
 import ru.quipy.payments.logic.*
@@ -16,6 +19,11 @@ import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.util.*
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import kotlin.math.ceil
 
 
 @Configuration
@@ -24,6 +32,8 @@ class PaymentAccountsConfig {
     companion object {
         private val javaClient = HttpClient.newBuilder().build()
         private val mapper = ObjectMapper().registerKotlinModule().registerModules(JavaTimeModule())
+
+        private const val executorStackSizeBytes = 256L * 1024
     }
 
     @Value("\${payment.hostPort}")
@@ -39,11 +49,7 @@ class PaymentAccountsConfig {
     lateinit var allowedAccounts: List<String>
 
     @Bean
-    fun accountAdapters(
-        paymentService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
-        meterRegistry: MeterRegistry,
-        timeouts: PaymentTimeoutProperties
-    ): List<PaymentExternalSystemAdapter> {
+    fun accountProperties(timeouts: PaymentTimeoutProperties): List<PaymentAccountProperties> {
         val request = HttpRequest.newBuilder()
             .uri(URI("http://${paymentProviderHostPort}/external/accounts?serviceName=$serviceName&token=$token"))
             .GET()
@@ -60,15 +66,48 @@ class PaymentAccountsConfig {
             .filter { it.accountName in allowedAccounts }
             .map { it.copy(enabled = true) }
             .onEach(::println)
-            .map {
-                PaymentExternalSystemAdapterImpl(
-                    it,
-                    paymentService,
-                    paymentProviderHostPort,
-                    token,
-                    meterRegistry,
-                    timeouts
-                )
-            }
+    }
+
+    @Bean
+    fun paymentExecutor(
+        accountProperties: List<PaymentAccountProperties>,
+        meterRegistry: MeterRegistry
+    ): ExecutorService {
+        val poolSize = accountProperties.sumOf {
+            ceil(it.rateLimitPerSec * it.averageProcessingTime.toMillis() / 1000.0).toInt()
+        }.coerceAtLeast(1)
+        println("Payment executor pool size: $poolSize")
+        return ExecutorServiceMetrics.monitor(
+            meterRegistry,
+            ThreadPoolExecutor(
+                poolSize,
+                poolSize,
+                0L,
+                TimeUnit.MILLISECONDS,
+                LinkedBlockingQueue(poolSize),
+                NamedThreadFactory("payment-submission-executor", executorStackSizeBytes),
+                CallerBlockingRejectedExecutionHandler()
+            ),
+            "payment-submission-executor",
+        )
+    }
+
+    @Bean
+    fun accountAdapters(
+        accountProperties: List<PaymentAccountProperties>,
+        paymentService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
+        meterRegistry: MeterRegistry,
+        timeouts: PaymentTimeoutProperties
+    ): List<PaymentExternalSystemAdapter> {
+        return accountProperties.map {
+            PaymentExternalSystemAdapterImpl(
+                it,
+                paymentService,
+                paymentProviderHostPort,
+                token,
+                meterRegistry,
+                timeouts
+            )
+        }
     }
 }
