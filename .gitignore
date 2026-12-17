@@ -19,7 +19,11 @@ target/
 *.iml
 *.ipr
 /http-client.env.json
-app-hw07*.log
+app-hw*.log
+
+### Local monitoring data & tooling ###
+grafana/data/
+prometheus/data/
 
 ### NetBeans ###
 /nbproject/private/
